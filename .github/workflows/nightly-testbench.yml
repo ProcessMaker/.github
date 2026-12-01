@@ -230,6 +230,9 @@ jobs:
           echo ""
           echo "=== Rate limit check complete ==="
 
+  # Run the four arch pipelines one after another so self-hosted runners and the
+  # shared cluster are not overloaded. Within each MT arch, tenants still run in
+  # parallel via start.sh --tenants. Later arches still run if an earlier one fails.
   fpm-st:
     name: fpm-st
     needs: [resolve, imageEKS]
@@ -247,7 +250,7 @@ jobs:
 
   fpm-mt:
     name: fpm-mt
-    needs: [resolve, imageEKS]
+    needs: [resolve, imageEKS, fpm-st]
     if: ${{ !cancelled() && needs.imageEKS.result == 'success' }}
     uses: ./.github/workflows/nightly-testbench-arch.yml
     secrets: inherit
@@ -262,7 +265,7 @@ jobs:
 
   octane-st:
     name: octane-st
-    needs: [resolve, imageEKS]
+    needs: [resolve, imageEKS, fpm-mt]
     if: ${{ !cancelled() && needs.imageEKS.result == 'success' }}
     uses: ./.github/workflows/nightly-testbench-arch.yml
     secrets: inherit
@@ -277,7 +280,7 @@ jobs:
 
   octane-mt:
     name: octane-mt
-    needs: [resolve, imageEKS]
+    needs: [resolve, imageEKS, octane-st]
     if: ${{ !cancelled() && needs.imageEKS.result == 'success' }}
     uses: ./.github/workflows/nightly-testbench-arch.yml
     secrets: inherit
