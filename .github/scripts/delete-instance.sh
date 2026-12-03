@@ -13,13 +13,13 @@
 #   REGISTRY_USERNAME, REGISTRY_PASSWORD, REGISTRY_HOST
 #   PRESERVE_TLS_DIR  if set, export TLS secret here before wiping the namespace
 #                     (for GHA artifact restore on redeploy)
-#   HELM_UNINSTALL_TIMEOUT   helm uninstall --timeout (default 10m)
+#   HELM_UNINSTALL_TIMEOUT   helm uninstall --timeout for hooks (default 2m)
 #   NAMESPACE_DELETE_TIMEOUT kubectl delete ns --timeout (default 600s)
 set -u
 
 FAILED=0
 DELETE_HARBOR="${DELETE_HARBOR:-false}"
-HELM_UNINSTALL_TIMEOUT="${HELM_UNINSTALL_TIMEOUT:-10m}"
+HELM_UNINSTALL_TIMEOUT="${HELM_UNINSTALL_TIMEOUT:-2m}"
 NAMESPACE_DELETE_TIMEOUT="${NAMESPACE_DELETE_TIMEOUT:-600s}"
 
 if [ -z "${INSTANCE:-}" ]; then
@@ -75,8 +75,10 @@ uninstall_helm() {
     return 1
   fi
 
-  echo "Uninstalling Helm release ${RELEASE} (timeout ${HELM_UNINSTALL_TIMEOUT})"
-  uninstall_out="$(helm uninstall "${RELEASE}" --wait --timeout "${HELM_UNINSTALL_TIMEOUT}" 2>&1)"
+  # No --wait: WaitForDelete routinely burns the full timeout on EFS PVC unmount
+  # while pods drain. Namespace delete below is the real cleanup barrier.
+  echo "Uninstalling Helm release ${RELEASE} (no --wait; timeout ${HELM_UNINSTALL_TIMEOUT} for hooks)"
+  uninstall_out="$(helm uninstall "${RELEASE}" --timeout "${HELM_UNINSTALL_TIMEOUT}" 2>&1)"
   uninstall_rc=$?
   echo "${uninstall_out}"
 
