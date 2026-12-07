@@ -169,7 +169,104 @@ jobs:
           curl -I --header "Authorization: Bearer ${{ secrets.GIT_TOKEN }}" https://api.github.com
           echo ""
           echo "=== Rate limit check complete ==="
-  
+
+  # Harbor replicates processmaker-scan-* tags to ECR; Inspector2 scans there.
+  # Poll until the scan is ACTIVE, then sticky-comment severity counts on the PR.
+  inspectorReport:
+    name: Inspector ECR scan report
+    needs: imageEKS
+    if: |
+      !cancelled() &&
+      needs.imageEKS.result == 'success' &&
+      github.event.action != 'closed' &&
+      inputs.delete == '' &&
+      !contains(github.event.pull_request.body, 'ci:skip-build') &&
+      github.event.pull_request.head.repo.name == 'processmaker' &&
+      startsWith(github.event.pull_request.head.ref, 'scan-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+
+      - name: Resolve image tag
+        run: |
+          branch="${{ github.event.pull_request.head.ref }}"
+          project="${{ github.event.pull_request.head.repo.name }}"
+          tag="$(echo "${project}-${branch}" | sed 's;/;-;g')"
+          echo "IMAGE_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "Resolved IMAGE_TAG=${tag}"
+
+      - name: Configure AWS credentials (Inspector read-only)
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::780138555770:role/GitHubActions-Inspector-ReadOnly
+          aws-region: us-east-1
+          audience: sts.amazonaws.com
+          mask-aws-account-id: true
+
+      - name: Wait for Inspector scan and collect counts
+        run: bash .github/scripts/inspector-ecr-report.sh
+
+      - name: Upsert PR comment
+        env:
+          GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          MARKER='<!-- inspector-ecr-scan -->'
+          BODY="$(cat inspector-report.md)"
+          comments_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100"
+
+          existing_id="$(curl -sS \
+            -H "Authorization: token ${GIT_TOKEN}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "${comments_url}" \
+            | jq -r --arg m "$MARKER" '
+                map(select(.body != null and (.body | contains($m))))
+                | .[0].id // empty
+              ')"
+
+          payload="$(jq -nc --arg body "$BODY" '{body: $body}')"
+
+          if [[ -n "$existing_id" ]]; then
+            echo "Updating existing comment ${existing_id}"
+            curl -sS \
+              -X PATCH \
+              -H "Authorization: token ${GIT_TOKEN}" \
+              -H "Accept: application/vnd.github.v3+json" \
+              -d "$payload" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
+              >/dev/null
+          else
+            echo "Creating new Inspector scan comment"
+            curl -sS \
+              -X POST \
+              -H "Authorization: token ${GIT_TOKEN}" \
+              -H "Accept: application/vnd.github.v3+json" \
+              -d "$payload" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              >/dev/null
+          fi
+
+      - name: Upload Inspector report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspector-ecr-report-${{ github.event.pull_request.number || github.run_id }}
+          path: |
+            inspector-report.md
+            inspector-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   deployEKS:
     name: deploy-EKS
     # !cancelled() opts out of the skip that cascades down from deleteEKS when it does not
