@@ -79,6 +79,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      image_digest: ${{ steps.push_harbor.outputs.image_digest }}
     steps:
 
       - name: Checkout
@@ -157,11 +159,22 @@ jobs:
       #   env:
       #     TRIVY_TIMEOUT: 30m
       - name: Push Enterprise Image to Harbor
+        id: push_harbor
         if: ${{ !contains(github.event.pull_request.body, 'ci:skip-build') }}
-        run: |          
-          docker tag processmaker/enterprise:${{env.IMAGE_TAG}} ${{ secrets.REGISTRY_HOST }}/processmaker/enterprise:${{env.IMAGE_TAG}}
-          docker push ${{ secrets.REGISTRY_HOST }}/processmaker/enterprise:${{env.IMAGE_TAG}}
-      
+        run: |
+          set -euo pipefail
+          ref="${{ secrets.REGISTRY_HOST }}/processmaker/enterprise:${{ env.IMAGE_TAG }}"
+          docker tag "processmaker/enterprise:${{ env.IMAGE_TAG }}" "$ref"
+          docker push "$ref"
+          # Manifest digest is stable across Harbor -> ECR replication; Inspector polls for this digest.
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$ref" | awk -F@ '{print $2}')"
+          if [[ -z "$digest" || "$digest" != sha256:* ]]; then
+            echo "Failed to resolve image digest for $ref (got: ${digest:-empty})" >&2
+            exit 1
+          fi
+          echo "Pushed $ref @ $digest"
+          echo "image_digest=${digest}" >> "$GITHUB_OUTPUT"
+
       - name: Check rate limit on failure
         if: failure()
         run: |
@@ -200,8 +213,14 @@ jobs:
           branch="${{ github.event.pull_request.head.ref }}"
           project="${{ github.event.pull_request.head.repo.name }}"
           tag="$(echo "${project}-${branch}" | sed 's;/;-;g')"
+          digest="${{ needs.imageEKS.outputs.image_digest }}"
+          if [[ -z "$digest" ]]; then
+            echo "imageEKS did not output image_digest; cannot wait for the rebuilt image" >&2
+            exit 1
+          fi
           echo "IMAGE_TAG=${tag}" >> "$GITHUB_ENV"
-          echo "Resolved IMAGE_TAG=${tag}"
+          echo "EXPECTED_DIGEST=${digest}" >> "$GITHUB_ENV"
+          echo "Resolved IMAGE_TAG=${tag} EXPECTED_DIGEST=${digest}"
 
       - name: Configure AWS credentials (Inspector read-only)
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3

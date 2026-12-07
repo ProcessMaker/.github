@@ -4,6 +4,7 @@
 #
 # Required env:
 #   IMAGE_TAG          ECR/Harbor tag (e.g. processmaker-scan-test-1)
+#   EXPECTED_DIGEST    sha256:... digest from the Harbor push for this build
 # Optional env:
 #   ECR_REPOSITORY     default: processmaker/enterprise
 #   AWS_REGION         default: us-east-1
@@ -26,7 +27,12 @@ if [[ -z "${IMAGE_TAG:-}" ]]; then
   echo "IMAGE_TAG is required" >&2
   exit 1
 fi
+if [[ -z "${EXPECTED_DIGEST:-}" || "$EXPECTED_DIGEST" != sha256:* ]]; then
+  echo "EXPECTED_DIGEST is required (sha256:... from the Harbor push)" >&2
+  exit 1
+fi
 
+IMAGE_DIGEST="$EXPECTED_DIGEST"
 deadline=$((SECONDS + TIMEOUT_SECONDS))
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
@@ -35,7 +41,7 @@ log() {
   echo "[inspector-ecr-report] $*" >&2
 }
 
-jq_filter_coverage() {
+jq_filter_coverage_by_tag() {
   jq -nc \
     --arg repo "$ECR_REPOSITORY" \
     --arg tag "$IMAGE_TAG" \
@@ -45,13 +51,17 @@ jq_filter_coverage() {
 jq_filter_findings() {
   jq -nc \
     --arg repo "$ECR_REPOSITORY" \
-    --arg tag "$IMAGE_TAG" \
-    '{ecrImageRepositoryName:[{comparison:"EQUALS",value:$repo}],ecrImageTags:[{comparison:"EQUALS",value:$tag}],findingStatus:[{comparison:"EQUALS",value:"ACTIVE"}]}'
+    --arg digest "$IMAGE_DIGEST" \
+    '{
+      ecrImageRepositoryName:[{comparison:"EQUALS",value:$repo}],
+      ecrImageHash:[{comparison:"EQUALS",value:$digest}],
+      findingStatus:[{comparison:"EQUALS",value:"ACTIVE"}]
+    }'
 }
 
 wait_for_ecr_image() {
   local digest
-  log "Waiting for ECR image ${ECR_REPOSITORY}:${IMAGE_TAG}"
+  log "Waiting for ECR ${ECR_REPOSITORY}:${IMAGE_TAG} to point at ${EXPECTED_DIGEST}"
   while (( SECONDS < deadline )); do
     if aws ecr describe-images \
       --region "$AWS_REGION" \
@@ -59,24 +69,29 @@ wait_for_ecr_image() {
       --image-ids "imageTag=${IMAGE_TAG}" \
       --output json >"$tmpdir/ecr.json" 2>/dev/null; then
       digest="$(jq -r '.imageDetails[0].imageDigest // empty' "$tmpdir/ecr.json")"
-      if [[ -n "$digest" ]]; then
-        IMAGE_DIGEST="$digest"
-        log "Found ECR image digest ${IMAGE_DIGEST}"
+      if [[ "$digest" == "$EXPECTED_DIGEST" ]]; then
+        log "ECR tag now points at expected digest ${IMAGE_DIGEST}"
         return 0
       fi
+      if [[ -n "$digest" ]]; then
+        log "ECR tag still at ${digest}; waiting for Harbor replication of ${EXPECTED_DIGEST}"
+      else
+        log "ECR tag present but digest empty; sleeping ${POLL_SECONDS}s"
+      fi
+    else
+      log "Image tag not in ECR yet; sleeping ${POLL_SECONDS}s"
     fi
-    log "Image not in ECR yet; sleeping ${POLL_SECONDS}s"
     sleep "$POLL_SECONDS"
   done
-  echo "Timed out waiting for ECR image ${ECR_REPOSITORY}:${IMAGE_TAG}" >&2
+  echo "Timed out waiting for ECR ${ECR_REPOSITORY}:${IMAGE_TAG} @ ${EXPECTED_DIGEST}" >&2
   exit 1
 }
 
 wait_for_inspector_active() {
   local filter status reason
-  filter="$(jq_filter_coverage)"
+  filter="$(jq_filter_coverage_by_tag)"
 
-  log "Waiting for Inspector coverage ACTIVE on ${IMAGE_TAG}"
+  log "Waiting for Inspector coverage ACTIVE on ${IMAGE_DIGEST}"
   while (( SECONDS < deadline )); do
     if ! aws inspector2 list-coverage \
       --region "$AWS_REGION" \
@@ -84,8 +99,17 @@ wait_for_inspector_active() {
       --output json >"$tmpdir/coverage.json" 2>/dev/null; then
       echo '{}' >"$tmpdir/coverage.json"
     fi
-    status="$(jq -r '.coveredResources[0].scanStatus.statusCode // "NONE"' "$tmpdir/coverage.json")"
-    reason="$(jq -r '.coveredResources[0].scanStatus.reason // "NONE"' "$tmpdir/coverage.json")"
+    # Tag filter can still return an older image briefly; require resourceId to end with our digest.
+    status="$(jq -r --arg d "$IMAGE_DIGEST" '
+      [.coveredResources[]?
+        | select(.resourceId != null and (.resourceId | endswith($d)))
+        | .scanStatus.statusCode][0] // "NONE"
+      ' "$tmpdir/coverage.json")"
+    reason="$(jq -r --arg d "$IMAGE_DIGEST" '
+      [.coveredResources[]?
+        | select(.resourceId != null and (.resourceId | endswith($d)))
+        | .scanStatus.reason][0] // "NONE"
+      ' "$tmpdir/coverage.json")"
     log "Coverage status=${status} reason=${reason}"
 
     if [[ "$status" == "ACTIVE" ]]; then
@@ -97,7 +121,7 @@ wait_for_inspector_active() {
     fi
     sleep "$POLL_SECONDS"
   done
-  echo "Timed out waiting for Inspector ACTIVE on ${IMAGE_TAG}" >&2
+  echo "Timed out waiting for Inspector ACTIVE on ${IMAGE_DIGEST}" >&2
   exit 1
 }
 
