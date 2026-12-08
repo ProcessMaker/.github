@@ -310,22 +310,21 @@ stable_counts() {
 }
 
 write_outputs() {
-  local counts total findings
-  counts="$(cat "$tmpdir/final-counts.json")"
+  local total
+  # Pass large JSON via --slurpfile (not --argjson) so findings do not hit ARG_MAX.
   total="$(jq '[.CRITICAL,.HIGH,.MEDIUM,.LOW,.INFORMATIONAL,.UNTRIAGED] | add' "$tmpdir/final-counts.json")"
-  findings="$(cat "$tmpdir/final-summary.json")"
 
   jq -nc \
     --arg repo "$ECR_REPOSITORY" \
     --arg tag "$IMAGE_TAG" \
     --arg digest "$IMAGE_DIGEST" \
-    --argjson counts "$counts" \
+    --slurpfile counts "$tmpdir/final-counts.json" \
     --argjson total "$total" \
     '{
       repository: $repo,
       imageTag: $tag,
       imageDigest: $digest,
-      findingSeverityCounts: $counts,
+      findingSeverityCounts: $counts[0],
       total: $total
     }' >"$OUT_JSON"
 
@@ -333,16 +332,16 @@ write_outputs() {
     --arg repo "$ECR_REPOSITORY" \
     --arg tag "$IMAGE_TAG" \
     --arg digest "$IMAGE_DIGEST" \
-    --argjson counts "$counts" \
+    --slurpfile counts "$tmpdir/final-counts.json" \
     --argjson total "$total" \
-    --argjson findings "$findings" \
+    --slurpfile findings "$tmpdir/final-summary.json" \
     '{
       repository: $repo,
       imageTag: $tag,
       imageDigest: $digest,
-      findingSeverityCounts: $counts,
+      findingSeverityCounts: $counts[0],
       total: $total,
-      findings: $findings
+      findings: $findings[0]
     }' >"$OUT_SUMMARY_JSON"
 
   {
