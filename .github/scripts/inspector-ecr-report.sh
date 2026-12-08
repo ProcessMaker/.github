@@ -9,8 +9,8 @@
 #   ECR_REPOSITORY     default: processmaker/enterprise
 #   AWS_REGION         default: us-east-1
 #   POLL_SECONDS       default: 20
-#   TIMEOUT_SECONDS    default: 1200
-#   CONSISTENCY_POLLS  consecutive identical counts required (default: 2)
+#   TIMEOUT_SECONDS    default: 1500
+#   CONSISTENCY_POLLS  consecutive identical counts required (default: 3)
 #   OUT_MD             markdown output path (default: inspector-report.md)
 #   OUT_JSON           counts json output path (default: inspector-report.json)
 #   OUT_SUMMARY_JSON   slim findings summary (default: inspector-report-summary.json)
@@ -19,8 +19,8 @@ set -euo pipefail
 ECR_REPOSITORY="${ECR_REPOSITORY:-processmaker/enterprise}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
 POLL_SECONDS="${POLL_SECONDS:-20}"
-TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-1200}"
-CONSISTENCY_POLLS="${CONSISTENCY_POLLS:-2}"
+TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-1500}"
+CONSISTENCY_POLLS="${CONSISTENCY_POLLS:-3}"
 OUT_MD="${OUT_MD:-inspector-report.md}"
 OUT_JSON="${OUT_JSON:-inspector-report.json}"
 OUT_SUMMARY_JSON="${OUT_SUMMARY_JSON:-inspector-report-summary.json}"
@@ -164,6 +164,57 @@ count_findings() {
   printf '%s\n' "$counts" >"$out_file"
 }
 
+counts_total() {
+  jq '[.CRITICAL,.HIGH,.MEDIUM,.LOW,.INFORMATIONAL,.UNTRIAGED] | add' "$1"
+}
+
+# ECR enhanced scanning exposes findingSeverityCounts only after findings are published.
+# null means the initial scan marker landed but findings have not been written yet.
+ecr_severity_counts_state() {
+  if ! aws ecr describe-image-scan-findings \
+    --region "$AWS_REGION" \
+    --repository-name "$ECR_REPOSITORY" \
+    --image-id "imageDigest=${IMAGE_DIGEST}" \
+    --output json >"$tmpdir/ecr-scan-findings.json" 2>/dev/null; then
+    echo "unavailable"
+    return
+  fi
+  jq -r '
+    if .imageScanFindings.findingSeverityCounts == null then
+      "pending"
+    else
+      (.imageScanFindings.findingSeverityCounts | to_entries | map(.value) | add // 0 | tostring)
+    end
+  ' "$tmpdir/ecr-scan-findings.json"
+}
+
+# Coverage can flip to ACTIVE/SUCCESSFUL before findings are queryable. Do not treat
+# consecutive zero counts as "stable" until findings have started publishing.
+wait_for_findings_populated() {
+  local total ecr_state
+  log "Waiting for findings to publish for ${IMAGE_DIGEST} (ACTIVE alone is not enough)"
+  while (( SECONDS < deadline )); do
+    count_findings "$tmpdir/counts.json"
+    total="$(counts_total "$tmpdir/counts.json")"
+    ecr_state="$(ecr_severity_counts_state)"
+    log "Findings not ready yet: inspector_total=${total} ecr_severity_total=${ecr_state}"
+
+    if (( total > 0 )); then
+      log "Inspector findings are visible (total=${total})"
+      return 0
+    fi
+    # Non-null ECR severity map means the scan published results, even if truly empty.
+    if [[ "$ecr_state" != "pending" && "$ecr_state" != "unavailable" ]]; then
+      log "ECR published findingSeverityCounts (total=${ecr_state})"
+      return 0
+    fi
+    sleep "$POLL_SECONDS"
+  done
+  echo "Timed out waiting for Inspector/ECR findings to publish for ${IMAGE_DIGEST}" >&2
+  echo "Coverage was ACTIVE/SUCCESSFUL but findingSeverityCounts stayed unset and list-findings stayed empty." >&2
+  exit 1
+}
+
 # Paginate ACTIVE findings once and write a developer-oriented summary to $1.
 # Keeps only fields useful for fixing remaining items (drops CVSS/vendor noise).
 collect_findings_summary() {
@@ -234,16 +285,18 @@ collect_findings_summary() {
 }
 
 stable_counts() {
-  local previous="" current identical=0
+  local previous="" current identical=0 total
   log "Collecting finding counts (need ${CONSISTENCY_POLLS} identical polls)"
   while (( SECONDS < deadline )); do
     count_findings "$tmpdir/counts.json"
     current="$(cat "$tmpdir/counts.json")"
-    log "Counts: ${current}"
+    total="$(counts_total "$tmpdir/counts.json")"
+    log "Counts: ${current} (identical=${identical}/${CONSISTENCY_POLLS})"
     if [[ "$current" == "$previous" ]]; then
       identical=$((identical + 1))
       if (( identical >= CONSISTENCY_POLLS )); then
         cp "$tmpdir/counts.json" "$tmpdir/final-counts.json"
+        log "Counts stable at total=${total}"
         return 0
       fi
     else
@@ -317,6 +370,7 @@ write_outputs() {
 
 wait_for_ecr_image
 wait_for_inspector_active
+wait_for_findings_populated
 stable_counts
 log "Collecting slim findings summary"
 collect_findings_summary "$tmpdir/final-summary.json"
