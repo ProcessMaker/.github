@@ -283,6 +283,7 @@ jobs:
           path: |
             inspector-report.md
             inspector-report.json
+            inspector-report-summary.json
           if-no-files-found: ignore
           retention-days: 14
 

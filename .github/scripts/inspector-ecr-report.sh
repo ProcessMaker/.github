@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Wait for a Harbor-replicated ECR image to finish Inspector2 scanning, then
-# emit severity counts as markdown (and optional JSON).
+# emit severity counts as markdown/JSON plus a slim findings summary for developers.
 #
 # Required env:
 #   IMAGE_TAG          ECR/Harbor tag (e.g. processmaker-scan-test-1)
@@ -12,7 +12,8 @@
 #   TIMEOUT_SECONDS    default: 1200
 #   CONSISTENCY_POLLS  consecutive identical counts required (default: 2)
 #   OUT_MD             markdown output path (default: inspector-report.md)
-#   OUT_JSON           json output path (default: inspector-report.json)
+#   OUT_JSON           counts json output path (default: inspector-report.json)
+#   OUT_SUMMARY_JSON   slim findings summary (default: inspector-report-summary.json)
 set -euo pipefail
 
 ECR_REPOSITORY="${ECR_REPOSITORY:-processmaker/enterprise}"
@@ -22,6 +23,7 @@ TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-1200}"
 CONSISTENCY_POLLS="${CONSISTENCY_POLLS:-2}"
 OUT_MD="${OUT_MD:-inspector-report.md}"
 OUT_JSON="${OUT_JSON:-inspector-report.json}"
+OUT_SUMMARY_JSON="${OUT_SUMMARY_JSON:-inspector-report-summary.json}"
 
 if [[ -z "${IMAGE_TAG:-}" ]]; then
   echo "IMAGE_TAG is required" >&2
@@ -162,6 +164,75 @@ count_findings() {
   printf '%s\n' "$counts" >"$out_file"
 }
 
+# Paginate ACTIVE findings once and write a developer-oriented summary to $1.
+# Keeps only fields useful for fixing remaining items (drops CVSS/vendor noise).
+collect_findings_summary() {
+  local out_file="$1"
+  local filter token page_file
+  filter="$(jq_filter_findings)"
+  echo '[]' >"$tmpdir/summary-findings.json"
+  token=""
+
+  while true; do
+    page_file="$tmpdir/findings-summary-page.json"
+    if [[ -n "$token" ]]; then
+      aws inspector2 list-findings \
+        --region "$AWS_REGION" \
+        --filter-criteria "$filter" \
+        --max-results 100 \
+        --next-token "$token" \
+        --output json >"$page_file"
+    else
+      aws inspector2 list-findings \
+        --region "$AWS_REGION" \
+        --filter-criteria "$filter" \
+        --max-results 100 \
+        --output json >"$page_file"
+    fi
+
+    jq -c -s '
+      .[0] + (
+        .[1].findings // []
+        | map({
+            severity: .severity,
+            title: (.title // ""),
+            description: (.description // ""),
+            vulnerabilityId: (.packageVulnerabilityDetails.vulnerabilityId // null),
+            fixAvailable: (.fixAvailable // null),
+            remediation: (.remediation.recommendation.text // null),
+            filePath: (
+              (
+                [.packageVulnerabilityDetails.vulnerablePackages[]? | .filePath // empty]
+                + [(.codeVulnerabilityDetails.filePath.filePath // empty)]
+              ) | map(select(length > 0)) | unique | join(", ")
+            ),
+            packages: (
+              [.packageVulnerabilityDetails.vulnerablePackages[]? // empty]
+              | map({
+                  name: .name,
+                  installedVersion: .version,
+                  fixedInVersion: (.fixedInVersion // null),
+                  filePath: (.filePath // null),
+                  packageManager: (.packageManager // null)
+                })
+            )
+          })
+      )
+    ' "$tmpdir/summary-findings.json" "$page_file" >"$tmpdir/summary-findings.next.json"
+    mv "$tmpdir/summary-findings.next.json" "$tmpdir/summary-findings.json"
+
+    token="$(jq -r '.nextToken // empty' "$page_file")"
+    [[ -z "$token" ]] && break
+  done
+
+  # Severity order: CRITICAL first, then HIGH, MEDIUM, LOW, INFORMATIONAL, UNTRIAGED.
+  jq '
+    def severity_rank:
+      {"CRITICAL":0,"HIGH":1,"MEDIUM":2,"LOW":3,"INFORMATIONAL":4,"UNTRIAGED":5}[.] // 99;
+    sort_by((.severity | severity_rank), .title, .filePath)
+  ' "$tmpdir/summary-findings.json" >"$out_file"
+}
+
 stable_counts() {
   local previous="" current identical=0
   log "Collecting finding counts (need ${CONSISTENCY_POLLS} identical polls)"
@@ -186,9 +257,10 @@ stable_counts() {
 }
 
 write_outputs() {
-  local counts total
+  local counts total findings
   counts="$(cat "$tmpdir/final-counts.json")"
   total="$(jq '[.CRITICAL,.HIGH,.MEDIUM,.LOW,.INFORMATIONAL,.UNTRIAGED] | add' "$tmpdir/final-counts.json")"
+  findings="$(cat "$tmpdir/final-summary.json")"
 
   jq -nc \
     --arg repo "$ECR_REPOSITORY" \
@@ -203,6 +275,22 @@ write_outputs() {
       findingSeverityCounts: $counts,
       total: $total
     }' >"$OUT_JSON"
+
+  jq -nc \
+    --arg repo "$ECR_REPOSITORY" \
+    --arg tag "$IMAGE_TAG" \
+    --arg digest "$IMAGE_DIGEST" \
+    --argjson counts "$counts" \
+    --argjson total "$total" \
+    --argjson findings "$findings" \
+    '{
+      repository: $repo,
+      imageTag: $tag,
+      imageDigest: $digest,
+      findingSeverityCounts: $counts,
+      total: $total,
+      findings: $findings
+    }' >"$OUT_SUMMARY_JSON"
 
   {
     echo "<!-- inspector-ecr-scan -->"
@@ -224,10 +312,12 @@ write_outputs() {
     echo "| **Total** | **${total}** |"
   } >"$OUT_MD"
 
-  log "Wrote ${OUT_MD} and ${OUT_JSON}"
+  log "Wrote ${OUT_MD}, ${OUT_JSON}, and ${OUT_SUMMARY_JSON}"
 }
 
 wait_for_ecr_image
 wait_for_inspector_active
 stable_counts
+log "Collecting slim findings summary"
+collect_findings_summary "$tmpdir/final-summary.json"
 write_outputs
