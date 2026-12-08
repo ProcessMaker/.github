@@ -9,7 +9,7 @@
 #   ECR_REPOSITORY     default: processmaker/enterprise
 #   AWS_REGION         default: us-east-1
 #   POLL_SECONDS       default: 20
-#   TIMEOUT_SECONDS    default: 1500
+#   TIMEOUT_SECONDS    default: 3600 (findings can take 30+ min to become queryable)
 #   CONSISTENCY_POLLS  consecutive identical counts required (default: 3)
 #   OUT_MD             markdown output path (default: inspector-report.md)
 #   OUT_JSON           counts json output path (default: inspector-report.json)
@@ -19,7 +19,7 @@ set -euo pipefail
 ECR_REPOSITORY="${ECR_REPOSITORY:-processmaker/enterprise}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
 POLL_SECONDS="${POLL_SECONDS:-20}"
-TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-1500}"
+TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-3600}"
 CONSISTENCY_POLLS="${CONSISTENCY_POLLS:-3}"
 OUT_MD="${OUT_MD:-inspector-report.md}"
 OUT_JSON="${OUT_JSON:-inspector-report.json}"

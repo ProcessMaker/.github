@@ -198,7 +198,8 @@ jobs:
       startsWith(github.event.pull_request.head.ref, 'scan-')
     runs-on: ubuntu-latest
     # Allow time for Harbor replication + Inspector ACTIVE + findings publish lag + consistency polls.
-    timeout-minutes: 35
+    # Findings for these images often stay empty for ~25-40m after ACTIVE/SUCCESSFUL.
+    timeout-minutes: 70
     permissions:
       contents: read
       id-token: write
@@ -236,6 +237,7 @@ jobs:
 
       - name: Upload Inspector report artifact
         id: upload-inspector-report
+        if: always() && !cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: inspector-ecr-report-${{ github.event.pull_request.number || github.run_id }}
@@ -247,6 +249,7 @@ jobs:
           retention-days: 14
 
       - name: Upsert PR comment
+        if: success()
         env:
           GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
