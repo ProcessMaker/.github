@@ -210,6 +210,8 @@ jobs:
           export CI_RELEASE_BRANCH=$RELEASE_BRANCH
           export CI_PACKAGE_BRANCH="${CI_PACKAGE_BRANCH}"
           export REGISTRY_HOST=${{ secrets.REGISTRY_HOST }}
+          # Invalidate pm build-core layer when the commit tip moves (branch name alone is not enough).
+          export CACHE_BUST="${{ github.sha }}"
           if [[ -d js-stack && -f js-stack/manifest.json ]] && [[ "$(jq 'length' js-stack/manifest.json)" -gt 0 ]]; then
             export JS_STACK_PATH="$(pwd)/js-stack"
             echo "Using pre-built JS stack at $JS_STACK_PATH"

@@ -131,6 +131,8 @@ jobs:
           cd pm4-k8s-distribution/images
           export CI_RELEASE_BRANCH=$RELEASE_BRANCH
           export REGISTRY_HOST=${{ secrets.REGISTRY_HOST }}
+          # Invalidate pm build-core layer when the PR/branch tip moves (branch name alone is not enough).
+          export CACHE_BUST="${{ github.event.pull_request.head.sha || github.sha }}"
           # Read the body from the env var. Inlining it into this script breaks when the body contains quotes or backticks.
           if [[ "$CI_PR_BODY" == *"ci:no-cache"* ]]; then
             export REBUILD_CACHE=true
