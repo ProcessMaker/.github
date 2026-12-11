@@ -192,8 +192,8 @@ jobs:
         env:
           FRANKENPHP_S3_BUCKET: ${{ secrets.FRANKENPHP_S3_BUCKET }}
         run: |
-          aws s3 cp "s3://${FRANKENPHP_S3_BUCKET}/frankenphp-8.5.13-v2" images/frankenphp --no-progress
-          echo "efe5e9579bbdcf7bf874be9548caa2683602c2de6b8904bad48dcbecc432374f  images/frankenphp" | sha256sum --check
+          aws s3 cp "s3://${FRANKENPHP_S3_BUCKET}/frankenphp-8.5.13-v2" pm4-k8s-distribution/images/frankenphp --no-progress
+          echo "efe5e9579bbdcf7bf874be9548caa2683602c2de6b8904bad48dcbecc432374f  pm4-k8s-distribution/images/frankenphp" | sha256sum --check
 
       - name: Login to Harbor
         if: ${{ !inputs.skip_build }}
